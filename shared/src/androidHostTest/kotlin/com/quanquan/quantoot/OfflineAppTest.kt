@@ -13,6 +13,7 @@ import com.quanquan.quantoot.auth.AccountStore
 import com.quanquan.quantoot.auth.FakePlatform
 import com.quanquan.quantoot.auth.Session
 import com.quanquan.quantoot.model.Account
+import com.quanquan.quantoot.model.AccountSource
 import com.quanquan.quantoot.model.Poll
 import com.quanquan.quantoot.model.PollOption
 import com.quanquan.quantoot.model.Status
@@ -27,6 +28,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -92,6 +95,31 @@ class OfflineAppTest {
         assertEquals(updatedName, server.account.value.displayName)
         compose.onNode(editProfile).performClick()
         compose.onNode(hasSetTextAction() and hasText(updatedName)).assertIsDisplayed()
+    }
+
+    @Test
+    fun postingDefaultsLanguageIsSelectedFromTheComposerListAndSaved() {
+        val server = OfflineMastodon()
+        openApp(server)
+        compose.onNodeWithContentDescription("Settings").performClick()
+        val postingDefaults = hasText("Posting defaults") and hasClickAction()
+        compose.onNode(waitFor(postingDefaults)).performClick()
+
+        val language = hasText("Posting language") and hasClickAction()
+        compose.onNode(waitFor(language)).assertTextContains("Default").performClick()
+        compose.onNode(hasScrollToKeyAction()).performScrollToKey("zh-TW")
+        compose.onNodeWithText("繁體中文").performClick()
+        compose.onNode(language).assertTextContains("繁體中文")
+        assertEquals(null, server.account.value.source?.language)
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) { server.account.value.source?.language == "zh-TW" }
+
+        compose.onNodeWithContentDescription("Close").performClick()
+        compose.onNode(waitFor(postingDefaults)).performClick()
+        compose.onNode(waitFor(language)).assertTextContains("繁體中文")
+        repeat(2) { compose.onNodeWithContentDescription("Close").performClick() }
+        newPost()
+        compose.onNode(waitFor(hasContentDescription("Post language, 繁體中文"))).assertIsDisplayed()
     }
 
     @Test
@@ -302,16 +330,25 @@ private class OfflineMastodon(private val metadata: CompletableDeferred<String>?
             "/api/v1/accounts/update_credentials" -> {
                 check(request.method == HttpMethod.Patch)
                 check(request.headers[HttpHeaders.Authorization] == "Bearer offline-test-token")
-                val multipart = request.body.toByteArray().decodeToString()
-                val displayNameHeader = Regex("name=\"?display_name\"?").find(multipart)!!
-                val value = multipart.substring(displayNameHeader.range.last + 1)
-                    .substringAfter("\r\n\r\n").substringBefore("\r\n")
-                check(value.isNotBlank())
-                account.value = account.value.copy(displayName = value)
+                val payload = request.body.toByteArray().decodeToString()
+                if (request.body.contentType == ContentType.Application.Json) {
+                    val source = Json.parseToJsonElement(payload).jsonObject.getValue("source").jsonObject
+                    val language = source.getValue("language").jsonPrimitive.content
+                    account.value = account.value.copy(source = AccountSource(language = language))
+                } else {
+                    val displayNameHeader = Regex("name=\"?display_name\"?").find(payload)!!
+                    val value = payload.substring(displayNameHeader.range.last + 1)
+                        .substringAfter("\r\n\r\n").substringBefore("\r\n")
+                    check(value.isNotBlank())
+                    account.value = account.value.copy(displayName = value)
+                }
                 Json.encodeToString(account.value)
             }
             "/api/v2/notifications/unread_count" -> """{"count":0}"""
-            "/api/v1/preferences", "/api/v1/markers" -> "{}"
+            "/api/v1/preferences" -> buildJsonObject {
+                put("posting:default:language", account.value.source?.language)
+            }.toString()
+            "/api/v1/markers" -> "{}"
             "/api/v1/streaming" -> return@MockEngine respond("{}", HttpStatusCode.ServiceUnavailable)
             else -> "[]"
         }

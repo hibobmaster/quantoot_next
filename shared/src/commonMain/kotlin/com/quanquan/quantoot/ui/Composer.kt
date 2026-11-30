@@ -362,7 +362,7 @@ fun ComposerScreen(ui: UiContext, route: Screen.Compose) {
         }
     }
 
-    val languageOptions = composerLanguages(ui.platform.languageTag, draft.language)
+    val languageOptions = postLanguageOptions(ui.platform.languageTag, draft.language)
     val languageLabel = languageOptions.first { it.first == draft.language }.second
     val visibilityLabel = tr(PostVisibility.from(draft.visibility).labelKey)
     val quotePolicies = if (route.edit == null) quoteOptions()
@@ -572,16 +572,6 @@ fun ComposerScreen(ui: UiContext, route: Screen.Compose) {
             dismissButton = { TextButton(enabled = !savingAlt, onClick = { editingAlt = null }) { Text(tr("mastodon_cancel")) } },
         )
     }
-}
-
-@Composable
-private fun composerLanguages(languageTag: String, selected: String): List<Pair<String, String>> {
-    val systemLanguage = languageTag.substringBefore('-').lowercase()
-    val options = listOf("" to tr("mastodon_language_default")) +
-        postLanguages.filter { it.first == systemLanguage }.map {
-            it.first to "${tr("settings_language_system")} (${it.second})"
-        } + postLanguages.filterNot { it.first == systemLanguage }
-    return if (options.any { it.first == selected }) options else options + (selected to selected)
 }
 
 private fun String.codePointCount(): Int = count { it !in '\uDC00'..'\uDFFF' }

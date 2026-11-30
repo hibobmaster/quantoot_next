@@ -536,7 +536,7 @@ class MastodonApi(
     suspend fun accountSettings(): AccountSettings {
         val account = verifyCredentials()
         val preferences = get<JsonObject>("/api/v1/preferences", true)
-        fun pref(key: String) = (preferences[key] as? JsonPrimitive)?.content
+        fun pref(key: String) = (preferences[key] as? JsonPrimitive)?.contentOrNull
         return AccountSettings(
             account.discoverable ?: false,
             account.indexable ?: false,

@@ -1,5 +1,6 @@
 package com.quanquan.quantoot.ui
 
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.quanquan.quantoot.model.CustomEmoji
@@ -40,6 +41,16 @@ internal fun insertAtSelection(value: TextFieldValue, insertion: String): TextFi
 internal fun visibleEmojiGroups(emojis: List<CustomEmoji>): Map<String, List<CustomEmoji>> =
     emojis.filter { it.visibleInPicker }.distinctBy { it.shortcode }
         .groupBy { it.category.orEmpty().trim() }
+
+@Composable
+internal fun postLanguageOptions(languageTag: String, selected: String): List<Pair<String, String>> {
+    val systemLanguage = languageTag.substringBefore('-').lowercase()
+    val options = listOf("" to tr("mastodon_language_default")) +
+        postLanguages.filter { it.first == systemLanguage }.map {
+            it.first to "${tr("settings_language_system")} (${it.second})"
+        } + postLanguages.filterNot { it.first == systemLanguage }
+    return if (options.any { it.first == selected }) options else options + (selected to selected)
+}
 
 internal val postLanguages = listOf(
     "ar" to "العربية", "ca" to "Català", "cs" to "Čeština", "da" to "Dansk",

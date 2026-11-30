@@ -298,12 +298,13 @@ private fun AccountDefaults(ui: UiContext, privacy: Boolean) {
         Choice(tr("mastodon_settings_visibility"), value.privacy, visibilityOptions()) {
             settings = value.copy(privacy = it)
         }
-        OutlinedTextField(
+        Choice(
+            tr("mastodon_settings_language"),
             value.language,
-            { settings = value.copy(language = it) },
-            label = { Text(tr("mastodon_settings_language")) },
-            modifier = Modifier.fillMaxWidth(),
-        )
+            postLanguageOptions(ui.platform.languageTag, value.language),
+        ) {
+            settings = value.copy(language = it)
+        }
         Toggle(tr("mastodon_sensitive_content"), value.sensitive) {
             settings = value.copy(sensitive = it)
         }
