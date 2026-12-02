@@ -2,6 +2,7 @@ package com.quanquan.quantoot.ui
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -20,6 +21,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -133,6 +135,12 @@ private fun SettingsIndex(ui: UiContext, state: SessionState) {
                 }
             }
         }
+        SettingsRow(
+            label = tr("settings_auto_refresh_timelines"),
+            icon = Icons.Default.Refresh,
+            checked = state.autoRefreshTimelines,
+            enabled = !state.busy,
+        ) { ui.run { ui.store.setAutoRefreshTimelines(!state.autoRefreshTimelines) } }
     }
     if (ui.me != null) {
         SettingsGroup(tr("mastodon_account_settings")) {
@@ -238,23 +246,27 @@ private fun SettingsRow(
     showChevron: Boolean = true,
     trailingValue: String? = null,
     enabled: Boolean = true,
+    checked: Boolean? = null,
     onClick: () -> Unit,
 ) {
-    Surface(onClick = onClick, modifier = Modifier.fillMaxWidth(), enabled = enabled, color = Color.Transparent) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 3.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, style = MaterialTheme.typography.bodyLarge)
-                if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (trailingValue != null) {
+    val interaction = if (checked == null) Modifier.clickable(enabled = enabled, onClick = onClick)
+        else Modifier.toggleable(checked, enabled = enabled, role = Role.Switch) { onClick() }
+    Row(
+        Modifier.fillMaxWidth().then(interaction).heightIn(min = 52.dp).padding(horizontal = 3.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (checked != null) {
+            Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+        } else {
+            if (trailingValue != null)
                 Text(trailingValue, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-            }
             if (showChevron) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }

@@ -379,6 +379,7 @@ private fun english2(): Map<String, String> = mapOf(
     "mastodon_settings_notify_followers" to "New followers",
     "mastodon_settings_notify_polls" to "Polls",
     "settings_app_preferences" to "App preferences",
+    "settings_auto_refresh_timelines" to "Auto-refresh timelines",
     "settings_current_server" to "Current server",
     "profile_automated_account" to "Automated account",
 )
@@ -776,6 +777,7 @@ private fun chinese2(): Map<String, String> = mapOf(
     "mastodon_settings_notify_followers" to "新关注者",
     "mastodon_settings_notify_polls" to "投票",
     "settings_app_preferences" to "应用偏好",
+    "settings_auto_refresh_timelines" to "自动刷新时间线",
     "settings_current_server" to "当前服务器",
     "profile_automated_account" to "自动化账号",
 )
@@ -1173,6 +1175,7 @@ private fun traditional2(): Map<String, String> = mapOf(
     "mastodon_settings_notify_followers" to "新追蹤者",
     "mastodon_settings_notify_polls" to "投票",
     "settings_app_preferences" to "應用程式偏好設定",
+    "settings_auto_refresh_timelines" to "自動更新時間軸",
     "settings_current_server" to "目前的伺服器",
     "profile_automated_account" to "自動化帳號",
 )

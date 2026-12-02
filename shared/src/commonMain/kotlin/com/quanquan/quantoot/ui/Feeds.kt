@@ -182,12 +182,15 @@ private fun <T> rememberFeedPager(
     project: (T) -> T?,
     displayedCount: (List<T>) -> Int = { it.size },
     visit: FeedVisit<T>? = null,
+    retainForSession: Boolean = false,
+    autoRefresh: Boolean = true,
     fetch: suspend (String?) -> Page<T>,
 ): FeedPager<T> {
     return key(cache, identity, viewport) {
         val scope = rememberCoroutineScope()
         var restored by remember { mutableStateOf(false) }
         var attachment by remember { mutableStateOf<FeedCacheSession<T>.Attachment?>(null) }
+        val autoRefreshEnabled by rememberUpdatedState(autoRefresh)
         val pager = remember {
             FeedPager(scope, id, project, onClose = { pager ->
                 try {
@@ -199,18 +202,32 @@ private fun <T> rememberFeedPager(
                 } finally {
                     scope.cancel()
                 }
-            }, beforeReplace = {
-                if (restored && viewport.isSettledAtTop()) viewport.requestTop()
+            }, beforeReplace = { resetToTop ->
+                if (restored && (resetToTop || viewport.isSettledAtTop())) viewport.requestTop()
+            }, requireOverlapForDeferredRefresh = { !autoRefreshEnabled }, onRefresh = { pager ->
+                // Include the first page in the reading batch even when the saved position is below it.
+                if (!autoRefreshEnabled && pager.pending.isNotEmpty()) pager.reveal()
+                if (retainForSession) attachment?.recordRefresh(
+                    pager.snapshot(viewport.position(), viewport.emptyPosition, id),
+                    shareFromOtherPane = !autoRefreshEnabled,
+                )
             }, fetch = fetch)
         }
+        suspend fun adoptNewerBatch(current: FeedCacheSession<T>.Attachment) {
+            if (pager.busy) return
+            val saved = current.readNewerBatch() ?: return
+            val position = pager.snapshot(viewport.position(), viewport.emptyPosition, id)
+            pager.restore(saved)
+            viewport.restore(position.restoredPosition(pager.rows, id, viewport.emptyPosition is FeedPosition.Leading))
+        }
         DisposableEffect(pager) {
-            val current = cache.attach(identity)
+            val current = cache.attach(identity, retainForSession)
             attachment = current
             scope.launch {
                 val savedVisit = visit?.snapshot
-                val saved = savedVisit ?: current.read()
+                val saved = savedVisit ?: current.read(useSessionSnapshot = !autoRefreshEnabled)
                 ensureActive()
-                if (!current.isCurrent) return@launch
+                if (!current.isAttached) return@launch
                 pager.restore(saved)
                 val readingPosition = if (visit == null) saved else savedVisit
                 viewport.restore(
@@ -218,7 +235,7 @@ private fun <T> rememberFeedPager(
                         ?: viewport.emptyPosition,
                 )
                 ensureActive()
-                if (!current.isCurrent) return@launch
+                if (!current.isAttached) return@launch
                 restored = true
                 snapshotFlow {
                     if (pager.ready) pager.snapshot(viewport.position(), viewport.emptyPosition, id) else null
@@ -227,19 +244,35 @@ private fun <T> rememberFeedPager(
             onDispose { pager.close() }
         }
         val foreground by ui.platform.foreground.collectAsState()
-        DisposableEffect(pager, isActive, foreground) {
+        DisposableEffect(pager, isActive, foreground, autoRefresh) {
             val job = if (isActive && foreground) scope.launch {
                 snapshotFlow { restored }.first { it }
-                launch { pager.revealWhenAtTop(viewport::isSettledAtTop) }
-                pager.load(defer = viewport.readingOlder())
-                launch {
-                    while (currentCoroutineContext().isActive) {
-                        delay(20_000)
-                        if (!pager.busy) pager.load(defer = viewport.readingOlder())
+                val current = checkNotNull(attachment)
+                if (autoRefresh) {
+                    launch { pager.revealWhenAtTop(viewport::isSettledAtTop) }
+                    pager.load(defer = viewport.readingOlder())
+                    launch {
+                        while (currentCoroutineContext().isActive) {
+                            delay(20_000)
+                            if (!pager.busy) pager.load(defer = viewport.readingOlder())
+                        }
+                    }
+                } else {
+                    pager.discardPending()
+                    current.refreshOnce {
+                        if (!pager.busy) pager.load(
+                            defer = viewport.readingOlder(), acceptResponse = { !current.refreshed },
+                        )?.join()
+                    }
+                    adoptNewerBatch(current)
+                    launch {
+                        snapshotFlow { current.isCurrent && current.hasNewerBatch && !pager.busy }
+                            .collect { if (it) adoptNewerBatch(current) }
                     }
                 }
                 snapshotFlow {
                     !pager.busy && pager.ready && pager.error == null && !pager.exhausted &&
+                        (autoRefresh || !current.isCurrent || !current.hasNewerBatch) &&
                         viewport.nearEnd(displayedCount(pager.rows))
                 }.collect { shouldLoad -> if (shouldLoad) pager.load(more = true) }
             } else null
@@ -260,20 +293,25 @@ internal fun rememberStatusPager(
     isActive: Boolean = true,
     visit: FeedVisit<Status>? = null,
 ): FeedPager<Status> {
+    val isHomeOrPublic = source == Timeline.Home || source is Timeline.Public
+    val settings by ui.store.state.collectAsState()
+    val autoRefresh = !isHomeOrPublic || settings.autoRefreshTimelines
     val pager = rememberFeedPager(
         ui, source.toString(), ui.statusFeedCache, viewport, isActive, { it.id }, ui.statuses::project,
         visit = visit,
+        retainForSession = isHomeOrPublic,
+        autoRefresh = autoRefresh,
     ) { cursor ->
         ui.statuses.read({ ui.api.timeline(source, maxId = cursor) }) { it.items }
     }
     val foreground by ui.platform.foreground.collectAsState()
     val streamSource = source.streamSource()
-    DisposableEffect(pager, streamSource, foreground, isActive) {
+    DisposableEffect(pager, streamSource, foreground, isActive, autoRefresh) {
         val job = if (isActive && foreground) pager.scope.launch {
             if (ui.me != null && streamSource != null && streamSource != StreamSource.User)
                 launch { ui.api.events(streamSource).collect { ui.ingest(it) } }
             ui.events.collect { event ->
-                pager.apply(event, streamSource, defer = viewport.readingOlder(), active = true)
+                pager.apply(event, streamSource, defer = viewport.readingOlder(), active = true, autoRefresh = autoRefresh)
             }
         } else null
         onDispose { job?.cancel() }

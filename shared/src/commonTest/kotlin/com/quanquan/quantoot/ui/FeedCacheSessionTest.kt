@@ -78,6 +78,40 @@ class FeedCacheSessionTest {
     }
 
     @Test
+    fun retainedSessionPreservesOlderRowsAndTheirCursorUntilTheAppCloses() = runTest {
+        val preferences = Preferences()
+        val session = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val reading = FeedSnapshot(
+            items = List(105) { Status(id = it.toString()) },
+            index = 102,
+            offset = 18,
+            nextCursor = "older",
+            continuationKnown = true,
+        )
+
+        val firstView = session.attach("home", retainForSession = true)
+        assertFalse(firstView.refreshed)
+        firstView.recordRefresh(reading)
+        firstView.close()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+
+        val resumed = session.attach("home", retainForSession = true)
+        assertTrue(resumed.refreshed)
+        assertEquals(reading, resumed.read(useSessionSnapshot = true))
+        session.close()
+
+        val reopened = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val newView = reopened.attach("home", retainForSession = true)
+        assertFalse(newView.refreshed)
+        val diskSnapshot = assertNotNull(newView.read(useSessionSnapshot = true))
+        assertEquals(100, diskSnapshot.items.size)
+        assertFalse(diskSnapshot.continuationKnown)
+        reopened.close()
+    }
+
+    @Test
     fun newerMemoryWinsWhenAnOlderDiskReadCompletesLate() = runTest {
         val preferences = Preferences()
         FeedCache(preferences, "a", Status.serializer()).write(snapshot("disk", 11))
@@ -116,6 +150,183 @@ class FeedCacheSessionTest {
         assertNull(read.await())
         assertEquals(snapshot("current", 71), incoming.read())
         incoming.close()
+        session.close()
+    }
+
+    @Test
+    fun survivingPaneCanSaveItsNewBatchAfterTheDetailCloses() = runTest {
+        val preferences = Preferences()
+        val session = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val primary = session.attach("public", retainForSession = true)
+        primary.recordRefresh(snapshot("initial", 8))
+        val detail = session.attach("public", retainForSession = true)
+        primary.checkpoint(snapshot("background", 70))
+        assertEquals(snapshot("initial", 8), detail.read(useSessionSnapshot = true))
+        detail.close(snapshot("detail", 22))
+
+        val refreshed = snapshot("refreshed", 0)
+        primary.recordRefresh(refreshed)
+        assertEquals(refreshed, primary.read(useSessionSnapshot = true))
+        val paged = refreshed.copy(
+            items = refreshed.items + Status(id = "older"),
+            index = 1, offset = 18, nextCursor = "older-tail",
+        )
+        primary.close(paged)
+
+        val returned = session.attach("public", retainForSession = true)
+        assertTrue(returned.refreshed)
+        assertEquals(paged, returned.read(useSessionSnapshot = true))
+        returned.close()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(paged, FeedCache(preferences, "public", Status.serializer()).read())
+        session.close()
+    }
+
+    @Test
+    fun livePaneCanFinishRestoringWhileTheDetailOwnsTheCache() = runTest {
+        val preferences = Preferences()
+        FeedCache(preferences, "public", Status.serializer()).write(snapshot("disk"))
+        val gate = CompletableDeferred<Unit>()
+        preferences.beforeRead = { gate.await() }
+        val session = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val primary = session.attach("public", retainForSession = true)
+        val restoring = async { primary.read(useSessionSnapshot = true) }
+        runCurrent()
+        val detail = session.attach("public", retainForSession = true)
+        gate.complete(Unit)
+        assertEquals(snapshot("disk"), restoring.await())
+
+        val refreshed = snapshot("from-primary")
+        primary.recordRefresh(refreshed, shareFromOtherPane = true)
+        assertTrue(detail.refreshed)
+        assertEquals(refreshed, detail.readNewerBatch())
+        detail.close()
+        primary.close()
+
+        val returned = session.attach("public", retainForSession = true)
+        assertTrue(returned.refreshed)
+        assertEquals(refreshed, returned.read(useSessionSnapshot = true))
+        session.close()
+    }
+
+    @Test
+    fun closingAStalePaneCannotOverwriteTheDetailPanesSuccessfulBatch() = runTest {
+        val preferences = Preferences()
+        val session = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val empty = FeedSnapshot<Status>()
+        val primary = session.attach("public", retainForSession = true)
+        primary.checkpoint(empty)
+        val detail = session.attach("public", retainForSession = true)
+        assertEquals(empty, detail.read(useSessionSnapshot = true))
+        val fresh = snapshot("successful-detail", 32)
+        detail.recordRefresh(fresh)
+        detail.close()
+        assertTrue(primary.hasNewerBatch)
+
+        primary.close(empty)
+        val returned = session.attach("public", retainForSession = true)
+        assertTrue(returned.refreshed)
+        assertEquals(fresh, returned.read(useSessionSnapshot = true))
+        returned.close()
+        runCurrent()
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(fresh, FeedCache(preferences, "public", Status.serializer()).read())
+        session.close()
+    }
+
+    @Test
+    fun identicalSuccessfulRefreshClearsTheSurvivingPanesErrorAndUnblocksPaging() = runTest {
+        val preferences = Preferences()
+        val cached = snapshot("cached")
+        FeedCache(preferences, "public", Status.serializer()).write(cached)
+        val session = FeedCacheSession(preferences, Status.serializer(), backgroundScope)
+        val primary = session.attach("public", retainForSession = true)
+        val primaryPager = FeedPager(backgroundScope, Status::id) { cursor ->
+            when (cursor) {
+                null -> error("Offline")
+                cached.nextCursor -> Page(listOf(Status(id = "older")))
+                else -> error("Unexpected cursor $cursor")
+            }
+        }
+        primaryPager.restore(primary.read(useSessionSnapshot = true))
+        primary.checkpoint(primaryPager.snapshot())
+        primaryPager.load()
+        runCurrent()
+        assertEquals("Offline", primaryPager.error)
+
+        val detail = session.attach("public", retainForSession = true)
+        assertEquals(cached, detail.read(useSessionSnapshot = true))
+        detail.recordRefresh(cached)
+        detail.close()
+
+        assertTrue(primary.isCurrent)
+        primaryPager.restore(assertNotNull(primary.readNewerBatch()))
+        assertNull(primaryPager.error)
+        primaryPager.load(more = true)
+        runCurrent()
+        assertEquals(listOf("cached", "older"), primaryPager.rows.map(Status::id))
+        session.close()
+    }
+
+    @Test
+    fun overlappingPanesShareOneInitialHeadRequestAndItsRows() = runTest {
+        val session = FeedCacheSession(Preferences(), Status.serializer(), backgroundScope)
+        val response = CompletableDeferred<Page<Status>>()
+        var requests = 0
+        fun pagerFor(attachment: FeedCacheSession<Status>.Attachment) = FeedPager(
+            backgroundScope, Status::id,
+            onRefresh = { attachment.recordRefresh(it.snapshot(), shareFromOtherPane = true) },
+        ) {
+            requests++
+            response.await()
+        }
+        val primary = session.attach("public", retainForSession = true)
+        val primaryPager = pagerFor(primary).also { it.restore() }
+        val first = launch {
+            primary.refreshOnce { primaryPager.load(acceptResponse = { !primary.refreshed })?.join() }
+        }
+        runCurrent()
+        assertEquals(1, requests)
+
+        val detail = session.attach("public", retainForSession = true)
+        val detailPager = pagerFor(detail).also { it.restore() }
+        val second = launch {
+            detail.refreshOnce { detailPager.load(acceptResponse = { !detail.refreshed })?.join() }
+            detail.readNewerBatch()?.let(detailPager::restore)
+        }
+        runCurrent()
+        assertEquals(1, requests)
+        val batch = listOf(Status(id = "new"), Status(id = "last"))
+        response.complete(Page(batch, "opaque-tail"))
+        first.join()
+        second.join()
+
+        assertEquals(1, requests)
+        assertEquals(batch, primaryPager.rows)
+        assertEquals(primaryPager.snapshot(), detailPager.snapshot())
+        session.close()
+    }
+
+    @Test
+    fun waitingPaneCanRetryWhenTheFirstLeavesBeforeRefreshing() = runTest {
+        val session = FeedCacheSession(Preferences(), Status.serializer(), backgroundScope)
+        val primary = session.attach("public", retainForSession = true)
+        val first = launch { primary.refreshOnce { awaitCancellation() } }
+        runCurrent()
+        val detail = session.attach("public", retainForSession = true)
+        val fresh = snapshot("loaded-by-detail")
+        val second = launch { detail.refreshOnce { detail.recordRefresh(fresh) } }
+        runCurrent()
+        assertFalse(detail.refreshed)
+
+        first.cancelAndJoin()
+        primary.close()
+        second.join()
+        assertTrue(detail.refreshed)
+        assertEquals(fresh, detail.read(useSessionSnapshot = true))
         session.close()
     }
 

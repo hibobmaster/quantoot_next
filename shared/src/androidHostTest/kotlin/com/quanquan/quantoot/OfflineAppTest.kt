@@ -24,6 +24,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.*
 import io.ktor.http.*
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -149,6 +150,82 @@ class OfflineAppTest {
         compose.onNodeWithText("Retry").performClick()
         compose.onNode(waitFor(hasText("Post refreshed after retry"))).assertIsDisplayed()
         compose.onNodeWithText(error).assertDoesNotExist()
+    }
+
+    @Test
+    fun disablingTimelineAutoRefreshKeepsTheCurrentBatchUntilPullToRefresh() {
+        val server = OfflineMastodon()
+        val initial = Status(id = "42", account = server.account.value, content = "Initially loaded post")
+        val latest = initial.copy(id = "43", content = "Posted during this reading session")
+        server.posts.value = listOf(initial)
+        openApp(server)
+        compose.onNode(waitFor(hasText(initial.content))).assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Settings").performClick()
+        val toggle = compose.onNode(hasText("Auto-refresh timelines") and isToggleable())
+        toggle.assertIsOn().performClick().assertIsOff()
+        server.posts.value = listOf(latest, initial)
+        compose.onNodeWithContentDescription("Close").performClick()
+        compose.onNode(waitFor(hasText(initial.content))).assertIsDisplayed()
+
+        server.platform.foreground.value = false
+        compose.waitForIdle()
+        server.platform.foreground.value = true
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(21_000)
+        compose.onNodeWithText(latest.content).assertDoesNotExist()
+        assertEquals(1, server.homeRefreshes.get())
+
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
+        compose.onNode(waitFor(hasText(latest.content))).assertIsDisplayed()
+        assertEquals(2, server.homeRefreshes.get())
+
+        val reopened = server.store(signedIn = true)
+        runBlocking { reopened.restore() }
+        assertEquals(false, reopened.state.value.autoRefreshTimelines)
+    }
+
+    @Test
+    fun restoredManualModeLoadsOnFirstViewAndCanReturnToAutomaticRefresh() {
+        val server = OfflineMastodon()
+        runBlocking { server.store(signedIn = true).setAutoRefreshTimelines(false) }
+        val initial = Status(id = "42", account = server.account.value, content = "Loaded on first view")
+        val latest = initial.copy(id = "43", content = "Loaded after re-enabling automatic refresh")
+        server.posts.value = listOf(initial)
+        openApp(server)
+        compose.onNode(waitFor(hasText(initial.content))).assertIsDisplayed()
+        assertEquals(1, server.homeRefreshes.get())
+
+        compose.onNodeWithContentDescription("Settings").performClick()
+        server.posts.value = listOf(latest, initial)
+        compose.onNode(hasText("Auto-refresh timelines") and isToggleable())
+            .assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithContentDescription("Close").performClick()
+        compose.onNode(waitFor(hasText(latest.content))).assertIsDisplayed()
+    }
+
+    @Test
+    fun switchingBackToAnAccountLoadsItsTimelineAgainWithAutoRefreshOff() {
+        val other = Account(id = "2", username = "other", acct = "other", displayName = "Other account")
+        val otherSession = Session(INSTANCE, "other-test-token", other)
+        val server = OfflineMastodon(additionalSessions = listOf(otherSession))
+        runBlocking { server.store(signedIn = true).setAutoRefreshTimelines(false) }
+        val first = Status(id = "42", account = server.account.value, content = "Initial post for the first account")
+        server.posts.value = listOf(first)
+        val store = openApp(server)
+        compose.onNode(waitFor(hasText(first.content))).assertIsDisplayed()
+        val firstAccount = checkNotNull(store.state.value.activeKey)
+
+        val second = Status(id = "45", account = other, content = "Post for the second account")
+        server.posts.value = listOf(second)
+        runBlocking { store.switchAccount(otherSession.key) }
+        compose.onNode(waitFor(hasText(second.content))).assertIsDisplayed()
+
+        val latest = first.copy(id = "43", content = "First account refreshed after switching back")
+        server.posts.value = listOf(latest)
+        runBlocking { store.switchAccount(firstAccount) }
+        compose.onNode(waitFor(hasText(latest.content))).assertIsDisplayed()
+        assertEquals(3, server.homeRefreshes.get())
     }
 
     @Test
@@ -296,10 +373,12 @@ private const val PUBLIC_TIMELINES =
 private class OfflineMastodon(
     private val metadata: CompletableDeferred<String>? = null,
     private val parentPost: CompletableDeferred<Status>? = null,
+    private val additionalSessions: List<Session> = emptyList(),
 ) {
     val platform = FakePlatform()
     val account = MutableStateFlow(Account(id = "1", username = "qa", acct = "qa", displayName = "Offline QA"))
     val posts = MutableStateFlow(emptyList<Status>())
+    val homeRefreshes = AtomicInteger()
     @Volatile var connectionFailure: CompletableDeferred<Unit>? = null
 
     fun store(signedIn: Boolean): AccountStore {
@@ -309,7 +388,7 @@ private class OfflineMastodon(
             val session = Session(INSTANCE, "offline-test-token", account.value)
             platform.secureStorage.values["mastodon_auth_state_v3"] = buildJsonObject {
                 put("active_session_key", session.key)
-                put("sessions", Json.encodeToJsonElement(listOf(session)))
+                put("sessions", Json.encodeToJsonElement(listOf(session) + additionalSessions))
             }.toString()
         }
         return AccountStore(platform, httpClientFactory = ::client)
@@ -326,9 +405,11 @@ private class OfflineMastodon(
         val body = when (path) {
             "/api/v2/instance" -> metadata?.await() ?: PUBLIC_TIMELINES
             "/api/v1/accounts/1", "/api/v1/accounts/verify_credentials" -> Json.encodeToString(account.value)
-            "/api/v1/timelines/home" -> Json.encodeToString(
-                posts.value.takeUnless { request.url.parameters["max_id"] != null }.orEmpty()
-            )
+            "/api/v1/timelines/home" -> {
+                val firstPage = request.url.parameters["max_id"] == null
+                if (firstPage) homeRefreshes.incrementAndGet()
+                Json.encodeToString(posts.value.takeIf { firstPage }.orEmpty())
+            }
             "/api/v1/statuses/42" -> Json.encodeToString(parentPost?.await() ?: posts.value.single())
             "/api/v1/statuses/42/context" -> "{}"
             "/api/v1/polls/9/votes" -> {

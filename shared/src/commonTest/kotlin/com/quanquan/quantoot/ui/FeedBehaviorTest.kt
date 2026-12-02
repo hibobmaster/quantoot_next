@@ -164,7 +164,7 @@ class FeedBehaviorTest {
         val requested = mutableListOf<String?>()
         var fresh = false
         val pager =
-            FeedPager(backgroundScope, { s: Status -> s.id }) { cursor ->
+            FeedPager(backgroundScope, Status::id, requireOverlapForDeferredRefresh = { true }) { cursor ->
                 requested += cursor
                 when (cursor) {
                     null ->
@@ -193,6 +193,47 @@ class FeedBehaviorTest {
         assertEquals(listOf(null, "opaque-1", "opaque-2", null, "opaque-3"), requested)
         assertEquals(listOf("new", "a", "b", "c", "d"), pager.rows.map { it.id })
         assertTrue(pager.exhausted)
+    }
+
+    @Test
+    fun retryingAnInitialRefreshWithDisjointRowsContinuesFromTheFreshCursor() = runTest {
+        val requested = mutableListOf<String?>()
+        val resets = mutableListOf<Boolean>()
+        val pager = FeedPager(
+            backgroundScope, Status::id,
+            beforeReplace = { resets += it },
+            requireOverlapForDeferredRefresh = { true },
+        ) { cursor ->
+            requested += cursor
+            when (cursor) {
+                null -> {
+                    if (requested.size == 1) error("Offline")
+                    Page(listOf(Status(id = "150"), Status(id = "131")), "fresh-opaque-tail")
+                }
+                "fresh-opaque-tail" -> Page(listOf(Status(id = "130"), Status(id = "101")), "mid-opaque-tail")
+                else -> error("Unexpected cursor $cursor")
+            }
+        }
+        pager.restore(FeedSnapshot(
+            listOf(Status(id = "100"), Status(id = "81")),
+            index = 1, offset = 18, nextCursor = "cached-opaque-tail", continuationKnown = true,
+        ))
+        pager.load(defer = true)
+        runCurrent()
+        assertEquals("Offline", pager.error)
+        assertEquals(listOf("100", "81"), pager.rows.map(Status::id))
+        assertTrue(resets.isEmpty())
+
+        pager.load(defer = true)
+        runCurrent()
+        assertEquals(listOf(true), resets)
+        assertEquals(listOf("150", "131"), pager.rows.map(Status::id))
+        assertTrue(pager.pending.isEmpty())
+        pager.load(more = true)
+        runCurrent()
+        assertEquals(listOf(null, null, "fresh-opaque-tail"), requested)
+        assertEquals(listOf("150", "131", "130", "101"), pager.rows.map(Status::id))
+        assertEquals("mid-opaque-tail", pager.snapshot().nextCursor)
     }
 
     @Test
@@ -387,6 +428,38 @@ class FeedBehaviorTest {
         pager.apply(StreamEvent.Reconnected(StreamSource.Local), StreamSource.Local, true, false)
         runCurrent()
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun disablingAutoRefreshIgnoresNewPostsAndReconnectsButStillAppliesEditsAndDeletes() = runTest {
+        val original = Status(id = "existing", content = "original")
+        val statuses = StatusProjection()
+        var requests = 0
+        val pager = FeedPager(backgroundScope, Status::id, statuses::project) {
+            requests++
+            Page(listOf(original))
+        }
+        pager.restore(FeedSnapshot(listOf(original)))
+        val source = StreamSource.User
+
+        fun receive(event: StreamEvent) {
+            statuses.apply(event)
+            pager.apply(event, source, defer = false, active = true, autoRefresh = false)
+        }
+
+        receive(StreamEvent.Created(source, Status(id = "new")))
+        receive(StreamEvent.Created(StreamSource.LocalWrite, Status(id = "published")))
+        receive(StreamEvent.Reconnected(source))
+        runCurrent()
+        assertEquals(0, requests)
+        assertEquals(listOf(original), pager.rows)
+        assertTrue(pager.pending.isEmpty())
+
+        val edited = original.copy(content = "edited")
+        receive(StreamEvent.Edited(source, edited))
+        assertEquals(listOf(edited), pager.rows)
+        receive(StreamEvent.Deleted(source, original.id))
+        assertTrue(pager.rows.isEmpty())
     }
 
 }

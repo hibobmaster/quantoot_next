@@ -6,6 +6,8 @@ import com.quanquan.quantoot.platform.KeyValueStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -111,12 +113,16 @@ internal class FeedCacheSession<T>(
     private val serializer: KSerializer<T>,
     private val scope: CoroutineScope,
 ) {
-    private inner class Entry(val key: String) {
+    private inner class Entry(val key: String, val retainForSession: Boolean) {
         val cache = FeedCache(preferences, key, serializer)
         var latest: FeedCache.Value<T>? = null
+        var sessionSnapshot: FeedSnapshot<T>? = null
+        var batchRevision by mutableLongStateOf(0L)
+        var refreshed by mutableStateOf(false)
+        val initialRefresh = Mutex()
         var revision = 0L
         var persistedRevision = 0L
-        var attachment: Long? = null
+        val attachments = mutableStateListOf<Long>()
         var writer: Job? = null
         val changes = Channel<Unit>(Channel.CONFLATED)
     }
@@ -128,22 +134,58 @@ internal class FeedCacheSession<T>(
     inner class Attachment internal constructor(key: String, private val epoch: Long) {
         private val entry = entries.getValue(key)
         private var closed = false
-        val isCurrent: Boolean
-            get() = !closed && !this@FeedCacheSession.closed &&
-                entries[entry.key] === entry && entry.attachment == epoch
+        private var displayedBatchRevision by mutableLongStateOf(0L)
+        val isAttached: Boolean
+            get() = !closed && !this@FeedCacheSession.closed && entries[entry.key] === entry
+        val isCurrent: Boolean get() = isAttached && entry.attachments.lastOrNull() == epoch
+        val refreshed: Boolean get() = entry.refreshed
+        val hasNewerBatch: Boolean get() = refreshed && displayedBatchRevision != entry.batchRevision
 
-        suspend fun read(): FeedSnapshot<T>? {
-            if (!isCurrent) return null
-            entry.latest?.let { return it.snapshot }
+        suspend fun refreshOnce(load: suspend () -> Unit) = entry.initialRefresh.withLock {
+            if (isAttached && !refreshed) load()
+        }
+
+        fun recordRefresh(snapshot: FeedSnapshot<T>, shareFromOtherPane: Boolean = false) {
+            if (!isAttached || !entry.retainForSession || (!shareFromOtherPane && !isCurrent)) return
+            save(snapshot, refreshCompleted = true)
+            entry.refreshed = true
+        }
+
+        fun readNewerBatch(): FeedSnapshot<T>? {
+            if (!isAttached || !hasNewerBatch) return null
+            return memorySnapshot(useSessionSnapshot = true)
+        }
+
+        private fun memorySnapshot(useSessionSnapshot: Boolean): FeedSnapshot<T>? =
+            (entry.sessionSnapshot?.takeIf { useSessionSnapshot } ?: entry.latest?.snapshot)
+                ?.also { displayedBatchRevision = entry.batchRevision }
+
+        suspend fun read(useSessionSnapshot: Boolean = false): FeedSnapshot<T>? {
+            if (!isAttached) return null
+            memorySnapshot(useSessionSnapshot)?.let { return it }
             val saved = entry.cache.read()
             currentCoroutineContext().ensureActive()
-            if (!isCurrent) return null
-            if (entry.latest == null && saved != null) entry.latest = entry.cache.prepare(saved)
-            return entry.latest?.snapshot
+            if (!isAttached) return null
+            memorySnapshot(useSessionSnapshot)?.let { return it }
+            val prepared = saved?.let { entry.cache.prepare(it) }
+            if (isCurrent) entry.latest = prepared
+            return prepared?.snapshot
         }
 
         fun checkpoint(snapshot: FeedSnapshot<T>) {
-            if (!isCurrent) return
+            if (!isCurrent || hasNewerBatch) return
+            save(snapshot)
+        }
+
+        private fun save(snapshot: FeedSnapshot<T>, refreshCompleted: Boolean = false) {
+            if (entry.retainForSession) {
+                val previous = entry.sessionSnapshot
+                if (refreshCompleted || previous == null || previous.items != snapshot.items ||
+                    previous.nextCursor != snapshot.nextCursor || previous.continuationKnown != snapshot.continuationKnown)
+                    entry.batchRevision++
+                displayedBatchRevision = entry.batchRevision
+                entry.sessionSnapshot = snapshot
+            }
             if (entry.latest?.snapshot != snapshot) {
                 val value = entry.cache.prepare(snapshot, entry.latest) ?: return
                 if (entry.latest != value) {
@@ -159,19 +201,17 @@ internal class FeedCacheSession<T>(
 
         fun close(snapshot: FeedSnapshot<T>? = null) {
             if (closed) return
-            if (isCurrent) {
-                snapshot?.let(::checkpoint)
-                entry.attachment = null
-                release(entry)
-            }
+            if (isCurrent) snapshot?.let(::checkpoint)
             closed = true
+            entry.attachments.remove(epoch)
+            release(entry)
         }
     }
 
-    fun attach(key: String): Attachment {
+    fun attach(key: String, retainForSession: Boolean = false): Attachment {
         check(!closed)
-        val entry = entries.getOrPut(key) { Entry(key) }
-        entry.attachment = ++epoch
+        val entry = entries.getOrPut(key) { Entry(key, retainForSession) }
+        entry.attachments.add(++epoch)
         return Attachment(key, epoch)
     }
 
@@ -191,7 +231,7 @@ internal class FeedCacheSession<T>(
     }
 
     private fun release(entry: Entry) {
-        if (entry.attachment == null && entry.writer == null && entry.revision == entry.persistedRevision &&
+        if (!entry.retainForSession && entry.attachments.isEmpty() && entry.writer == null && entry.revision == entry.persistedRevision &&
             entries[entry.key] === entry)
             entries.remove(entry.key)
     }
@@ -210,7 +250,9 @@ internal class FeedPager<T>(
     private val id: (T) -> String,
     private val project: (T) -> T? = { it },
     private val onClose: (FeedPager<T>) -> Unit = {},
-    private val beforeReplace: () -> Unit = {},
+    private val beforeReplace: (resetToTop: Boolean) -> Unit = {},
+    private val requireOverlapForDeferredRefresh: () -> Boolean = { false },
+    private val onRefresh: (FeedPager<T>) -> Unit = {},
     private val fetch: suspend (String?) -> Page<T>,
 ) {
     var rows by mutableStateOf<List<T>>(emptyList())
@@ -257,14 +299,16 @@ internal class FeedPager<T>(
         exhausted = continuationKnown && cursor == null
         busy = false
         paging = false
+        error = null
+        failedMore = false
         ready = true
     }
 
     fun snapshot(index: Int = 0, offset: Int = 0): FeedSnapshot<T> =
         FeedSnapshot(projected(rows), index, offset, cursor, continuationKnown)
 
-    fun load(more: Boolean = false, defer: Boolean = false) {
-        if (closed || !ready || (more && (busy || exhausted || !continuationKnown))) return
+    fun load(more: Boolean = false, defer: Boolean = false, acceptResponse: () -> Boolean = { true }): Job? {
+        if (closed || !ready || (more && (busy || exhausted || !continuationKnown))) return null
         if (!more) request?.cancel()
         val version = ++generation
         val maxId = if (more) cursor else null
@@ -277,36 +321,38 @@ internal class FeedPager<T>(
             try {
                 val result = fetch(maxId)
                 currentCoroutineContext().ensureActive()
-                if (version != generation) return@launch
+                if (version != generation || !acceptResponse()) return@launch
                 val page = projected(result.items)
                 val confirmed = result.items.map(id).toSet()
                 creations = projected(creations).filterNot { id(it) in confirmed }
                 prune()
                 val existing = rows.map(id).toSet()
                 val updates = page.associateBy(id)
+                val firstKnown = if (defer) page.indexOfFirst { id(it) in existing } else -1
+                val resetToTop = defer && firstKnown < 0 && requireOverlapForDeferredRefresh()
                 if (more) {
                     rows = rows.map { updates[id(it)] ?: it } + page.filterNot { id(it) in existing }
                     exhausted = result.nextCursor == null || result.nextCursor == maxId
                     cursor = result.nextCursor
                     continuationKnown = true
-                } else if (preserveTail) {
-                    val firstKnown = page.indexOfFirst { id(it) in existing }
+                } else if (preserveTail && !resetToTop) {
                     val arrivals = if (firstKnown < 0) page else page.take(firstKnown)
                     pending = projected(creations + arrivals + pending)
                         .filterNot { id(it) in existing }.take(100)
                     rows = rows.map { updates[id(it)] ?: it }
                 } else {
-                    beforeReplace()
+                    beforeReplace(resetToTop)
                     rows = projected(creations + pending + page)
                     pending = emptyList()
                     cursor = result.nextCursor
                     continuationKnown = true
                     exhausted = result.nextCursor == null
                 }
+                if (!more) onRefresh(this@FeedPager)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (version == generation) error = e.message ?: "Request failed"
+                if (version == generation && acceptResponse()) error = e.message ?: "Request failed"
             } finally {
                 if (version == generation) {
                     busy = false
@@ -314,6 +360,7 @@ internal class FeedPager<T>(
                 }
             }
         }
+        return request
     }
 
     fun created(item: T, defer: Boolean) {
@@ -332,9 +379,14 @@ internal class FeedPager<T>(
 
     fun reveal() {
         if (closed) return
-        if (pending.isNotEmpty()) beforeReplace()
+        if (pending.isNotEmpty()) beforeReplace(false)
         rows = projected(pending + rows)
         pending = emptyList()
+    }
+
+    fun discardPending() {
+        pending = emptyList()
+        creations = emptyList()
     }
 
     fun prune() {
@@ -395,16 +447,17 @@ internal fun FeedPager<Status>.apply(
     source: StreamSource?,
     defer: Boolean,
     active: Boolean,
+    autoRefresh: Boolean = true,
 ) {
     when (event) {
-        is StreamEvent.Created -> when (event.source) {
+        is StreamEvent.Created -> if (autoRefresh) when (event.source) {
             StreamSource.LocalWrite -> if (active) load(defer = defer)
             source -> created(event.status, defer = defer)
             else -> Unit
         }
         is StreamEvent.Edited, is StreamEvent.Deleted -> prune()
         is StreamEvent.Reconnected ->
-            if (active && (source == null || event.source == source)) load(defer = defer)
+            if (autoRefresh && active && (source == null || event.source == source)) load(defer = defer)
         is StreamEvent.Notify -> Unit
     }
 }

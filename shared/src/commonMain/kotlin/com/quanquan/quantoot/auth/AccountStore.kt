@@ -49,6 +49,7 @@ data class SessionState(
     val activeKey: String? = null,
     val authorizationRevision: Long = 0,
     val locale: String? = null,
+    val autoRefreshTimelines: Boolean = true,
     val busy: Boolean = false,
     val error: String? = null,
 ) {
@@ -100,6 +101,7 @@ class AccountStore(
         try {
             val savedGuest = platform.preferences.read(INSTANCE_KEY)
             val locale = platform.preferences.read(LOCALE_KEY)?.let(::validateLocale)
+            val autoRefreshTimelines = platform.preferences.read(AUTO_REFRESH_TIMELINES_KEY)?.toBooleanStrictOrNull() ?: true
             val guest = savedGuest?.let(::normalizeInstance)
             val raw = platform.secureStorage.read(SECURE_KEY)
             val restored = if (raw != null) decodeSnapshot(raw) else migrateLegacy()
@@ -114,6 +116,7 @@ class AccountStore(
                     activeKey = restored.activeKey,
                     authorizationRevision = authorizationRevision(restored),
                     locale = locale,
+                    autoRefreshTimelines = autoRefreshTimelines,
                 )
         } catch (cancelled: CancellationException) {
             mutableState.value = state.value.copy(busy = false)
@@ -289,6 +292,11 @@ class AccountStore(
         mutableState.value = state.value.copy(locale = locale)
     }
 
+    internal suspend fun setAutoRefreshTimelines(enabled: Boolean) = operation {
+        platform.preferences.write(AUTO_REFRESH_TIMELINES_KEY, enabled.toString())
+        mutableState.value = state.value.copy(autoRefreshTimelines = enabled)
+    }
+
     suspend fun updateAccount(account: Account) = operation {
         validateAccount(account)
         val current = state.value.activeSession ?: fail("Sign in before updating an account.")
@@ -436,6 +444,7 @@ class AccountStore(
 private const val SECURE_KEY = "mastodon_auth_state_v3"
 private const val INSTANCE_KEY = "mastodon_instance_host_v1"
 private const val LOCALE_KEY = "app_locale"
+private const val AUTO_REFRESH_TIMELINES_KEY = "auto_refresh_timelines"
 private const val REDIRECT = "quantoot://mastodon-auth"
 private const val SCOPES = "read write follow"
 private const val AUTH_LIFETIME_MS = 10 * 60 * 1000L
