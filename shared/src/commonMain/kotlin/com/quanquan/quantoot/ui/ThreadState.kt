@@ -40,6 +40,8 @@ internal class ThreadState(
         get() = if (missingRoot) null else focal?.let(project)
     val rootUnavailable: Boolean
         get() = missingRoot || (focal != null && root == null)
+    val rootResolved: Boolean
+        get() = focal != null || missingRoot
     val ancestors: List<Status>
         get() = ancestorMembers.mapNotNull(project)
     val descendants: List<Status>

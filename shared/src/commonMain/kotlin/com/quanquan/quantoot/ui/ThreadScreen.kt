@@ -49,7 +49,7 @@ fun ThreadScreen(ui: UiContext, id: String, focusReplyId: String? = null) {
         if (positioned) return@LaunchedEffect
         focusReplyId?.let { ui.statuses.known(it) }?.let(thread::includePublished)
         val index = snapshotFlow {
-            if (!thread.loaded) null
+            if (!thread.loaded || !thread.rootResolved) null
             else if (focusReplyId == null) thread.ancestors.size
             else thread.descendants.indexOfFirst { it.id == focusReplyId }
                 .takeIf { it >= 0 }?.let { thread.ancestors.size + 2 + it }
@@ -89,6 +89,8 @@ fun ThreadScreen(ui: UiContext, id: String, focusReplyId: String? = null) {
                         thread.busy -> Loading()
                     }
                 }
+                if (!thread.rootResolved) return@LazyColumn
+
                 item(key = "replies") {
                     Text(
                         tr("mastodon_replies"),

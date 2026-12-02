@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
@@ -197,6 +199,31 @@ class OfflineAppTest {
     }
 
     @Test
+    fun repliesHeadingWaitsForTheParentPost() {
+        val response = CompletableDeferred<Status>()
+        val server = OfflineMastodon(parentPost = response)
+        val account = server.account.value
+        server.posts.value = listOf(
+            Status(id = "43", account = account, inReplyToId = "42", content = "A reply"),
+        )
+        openApp(server)
+        val parentLink = hasText("View parent post") and hasClickAction()
+        compose.onNode(waitFor(parentLink)).performClick()
+
+        val loading = SemanticsMatcher.expectValue(
+            SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate,
+        )
+        compose.onNode(waitFor(loading)).assertIsDisplayed()
+        compose.onNodeWithText("Replies").assertDoesNotExist()
+        compose.onNodeWithText("Reply").assertIsNotEnabled()
+
+        response.complete(Status(id = "42", account = account, content = "The parent post"))
+        compose.onNode(waitFor(hasText("The parent post"))).assertIsDisplayed()
+        compose.onNode(waitFor(hasText("Replies"))).assertIsDisplayed()
+        compose.onNodeWithText("Reply").assertIsEnabled()
+    }
+
+    @Test
     fun singleChoicePollCanBeClearedBeforeVotingAndShowsLocalDeadline() {
         val server = OfflineMastodon()
         val deadline = "2099-11-27T23:30:45.000Z"
@@ -266,7 +293,10 @@ private const val CAPABILITIES_KEY = "guest_timeline_access_v1_offline.example"
 private const val PUBLIC_TIMELINES =
     """{"configuration":{"timelines_access":{"live_feeds":{"local":"public","remote":"disabled"}}}}"""
 
-private class OfflineMastodon(private val metadata: CompletableDeferred<String>? = null) {
+private class OfflineMastodon(
+    private val metadata: CompletableDeferred<String>? = null,
+    private val parentPost: CompletableDeferred<Status>? = null,
+) {
     val platform = FakePlatform()
     val account = MutableStateFlow(Account(id = "1", username = "qa", acct = "qa", displayName = "Offline QA"))
     val posts = MutableStateFlow(emptyList<Status>())
@@ -299,7 +329,7 @@ private class OfflineMastodon(private val metadata: CompletableDeferred<String>?
             "/api/v1/timelines/home" -> Json.encodeToString(
                 posts.value.takeUnless { request.url.parameters["max_id"] != null }.orEmpty()
             )
-            "/api/v1/statuses/42" -> Json.encodeToString(posts.value.single())
+            "/api/v1/statuses/42" -> Json.encodeToString(parentPost?.await() ?: posts.value.single())
             "/api/v1/statuses/42/context" -> "{}"
             "/api/v1/polls/9/votes" -> {
                 check(request.method == HttpMethod.Post)
