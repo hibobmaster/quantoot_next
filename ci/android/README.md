@@ -1,6 +1,6 @@
 # QuanToot Android CI
 
-Register a repository-level Linux x86_64 runner in Forgejo with the `android-ci` label. Pushes to `main` and pull requests targeting `main` run the shared tests and build a debug APK. Android CI skips changes limited to the website, `docs/`, `.audit/`, iOS-specific code, or GitHub workflows. Forgejo Actions retains test report artifacts for 14 days. Pushing a version tag such as `v0.6.5` on a commit in the history of `main` runs the tests and produces four signed, ABI-specific release APKs.
+The `android-verify` label runs the shared tests and builds a debug APK on pushes to `main` and pull requests targeting `main`. Android CI skips changes limited to the website, `docs/`, `.audit/`, iOS-specific code, or GitHub workflows. Forgejo Actions retains test report artifacts for 14 days. Pushing a version tag such as `v0.6.5` on a commit in the history of `main` runs the tests and produces four signed, ABI-specific release APKs on the `android-ci` label.
 
 ## Runner and signing service
 
@@ -13,6 +13,8 @@ docker network create quantoot-ci
 ```
 
 Enable Actions in the Forgejo repository settings and create a repository-level runner. Merge the `server.connections` configuration provided by Forgejo into `runner.example.yml`, then install it as `/opt/quantoot-ci/runner.yml` with ownership `root:quantoot-runner` and mode `0640`. The supplied systemd unit starts `/opt/quantoot-ci/bin/forgejo-runner` under the `quantoot-runner` system account. The runner uses a dedicated Docker network and blocks arbitrary host volume mounts and Docker socket access from job containers.
+
+The example configuration gives the runner on the signing host both labels. On an additional Linux x86_64 runner, build the `runner` image, advertise only `android-verify`, and use a separate repository registration. Keep `android-ci` on the host that runs the signing service so it can also handle reruns of existing release tags.
 
 The workflow caches the Gradle Wrapper, downloaded dependencies, and dependency resolution metadata. The cache key changes with the Wrapper, version catalog, and repository configuration. Successful test jobs triggered by pushes to `main` write to the shared cache. Pull request and release tag jobs can read it. Runner v13.2.1 removes entries that have been unused for seven days or were created more than 30 days ago. The cache resides at `/var/lib/quantoot-ci/cache` on the VPS.
 

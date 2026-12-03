@@ -30,7 +30,7 @@ env:
 jobs:
   verify:
     if: forgejo.ref_type != 'tag'
-    runs-on: android-ci
+    runs-on: android-verify
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

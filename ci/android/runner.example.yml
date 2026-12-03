@@ -3,6 +3,7 @@ runner:
   timeout: 35m
   labels:
     - android-ci:docker://quantoot-android-ci:37
+    - android-verify:docker://quantoot-android-ci:37
 
 cache:
   enabled: true
