@@ -20,13 +20,6 @@ RUN set -eu; \
     sdkmanager --install 'platform-tools' 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'; \
     rm -r /tmp/android-tools /tmp/android-tools.zip
 
-FROM android-sdk AS signer
-RUN apt-get update \
-    && apt-get install --no-install-recommends -y python3 python3-cryptography python3-jwt \
-    && rm -rf /var/lib/apt/lists/*
-COPY signer.py /opt/quantoot/signer.py
-ENTRYPOINT ["python3", "/opt/quantoot/signer.py"]
-
 FROM android-sdk AS runner
 RUN apt-get update \
     && apt-get install --no-install-recommends -y zstd \

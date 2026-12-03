@@ -65,10 +65,9 @@ jobs:
           retention-days: 14
 
   release:
-    if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/v')
-    runs-on: android-ci
+    if: forgejo.event_name == 'push' && startsWith(forgejo.ref, 'refs/tags/v') && forgejo.actor == forgejo.repository_owner
+    runs-on: android-release
     timeout-minutes: 30
-    enable-openid-connect: true
     steps:
       - uses: https://data.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -85,9 +84,32 @@ jobs:
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
           key: quantoot-gradle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', 'settings.gradle.kts') }}
-      - name: Build release APKs
-        run: ./gradlew --no-daemon -PsplitApks=true :shared:testAndroidHostTest :androidApp:assembleRelease --console=plain
-      - name: Sign and verify the four APKs
-        run: bash ci/android/request-signing.sh
+      - name: Run Android host tests
+        run: ./gradlew --no-daemon :shared:testAndroidHostTest --console=plain
+      - name: Assemble signed release APKs
+        shell: bash
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP_DIR:?Missing runner.temp}"
+          : "${ANDROID_KEYSTORE_BASE64:?Missing ANDROID_KEYSTORE_BASE64 secret}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD secret}"
+          : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS secret}"
+          : "${ANDROID_KEY_PASSWORD:?Missing ANDROID_KEY_PASSWORD secret}"
+
+          umask 077
+          signing_dir=$(mktemp -d "$RUNNER_TEMP_DIR/quantoot-signing.XXXXXXXX")
+          trap 'rm -r -- "$signing_dir"' EXIT
+          export ANDROID_KEYSTORE_PATH="$signing_dir/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          ./gradlew --no-daemon -PsplitApks=true :androidApp:assembleRelease --console=plain
+      - name: Verify and prepare the four APKs
+        run: node ci/android/prepare-release.mjs
       - name: Publish signed APKs to Forgejo Releases
         run: node ci/android/publish-release.mjs
