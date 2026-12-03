@@ -1,8 +1,8 @@
 runner:
   capacity: 1
+  fetch_interval: 60s
   timeout: 35m
   labels:
-    - android-ci:docker://quantoot-android-ci:37
     - android-verify:docker://quantoot-android-ci:37
     - android-release:docker://quantoot-android-ci:37
 
