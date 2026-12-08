@@ -19,4 +19,4 @@ container:
   valid_volumes: []
   docker_host: "-"
   force_pull: false
-  options: --cpus=2 --memory=3g --memory-swap=4g --pids-limit=512 --cap-drop=NET_RAW --security-opt=no-new-privileges
+  options: --cpus=2 --memory=4g --memory-swap=5g --pids-limit=512 --cap-drop=NET_RAW --security-opt=no-new-privileges

@@ -13,12 +13,7 @@ docker network create quantoot-ci
 
 Enable Actions in the Forgejo repository settings and create a repository-level runner. Merge the `server.connections` configuration provided by Forgejo into `runner.example.yml`, then install it as `/opt/quantoot-ci/runner.yml` with ownership `root:quantoot-runner` and mode `0640`. The supplied systemd unit starts `/opt/quantoot-ci/bin/forgejo-runner` under the `quantoot-runner` system account. The runner uses a dedicated Docker network and blocks arbitrary host volume mounts and Docker socket access from job containers.
 
-Use a separate repository registration on each host. The example advertises the shared `android-verify` and `android-release` labels. Apply these host-specific settings:
-
-| Host | `runner.fetch_interval` | `container.options` |
-| --- | --- | --- |
-| Las | `60s` | `--cpus=2 --memory=3g --memory-swap=4g --pids-limit=512 --cap-drop=NET_RAW --security-opt=no-new-privileges` |
-| GCE | `5s` | `--cpus=2 --cpu-shares=512 --memory=5g --memory-swap=5g --oom-score-adj=500 --pids-limit=512 --cap-drop=NET_RAW --security-opt=no-new-privileges` |
+Las is the active runner. The example uses a 60-second fetch interval, advertises `android-verify` and `android-release`, and caps each job at 4 GiB of RAM and 1 GiB of additional swap. Use a separate repository registration for any additional host.
 
 On Las, add `android-ci:docker://quantoot-android-ci:37` for website deployments and existing tag workflows. When rebuilding Las for historical tag reruns, restore the signing container using the [v0.6.12 signing service instructions](https://git.qqs.tw/bobmaster/quantoot_next/src/tag/v0.6.12/ci/android/README.md) before enabling that label. Forgejo assigns a pending job to a matching runner as it requests work.
 
@@ -30,7 +25,7 @@ Before enabling the cache, set `cache.host` to the gateway of the `quantoot-ci` 
 docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' quantoot-ci
 ```
 
-Install `nftables`. On GCE, install `gce-runner.conf` at `/etc/systemd/system/quantoot-forgejo-runner.service.d/10-gce.conf` and run `systemctl daemon-reload` before installing or replacing the firewall script. The drop-in uses the runner binary at `/usr/local/bin/forgejo-runner` and enables the GCE firewall profile. That profile allows CI containers to reach the host cache proxy and Google Cloud DNS while blocking new connections to other host services and to the metadata service.
+Install `nftables`. For any future GCE runner, install `gce-runner.conf` at `/etc/systemd/system/quantoot-forgejo-runner.service.d/10-gce.conf` and run `systemctl daemon-reload` before installing or replacing the firewall script. The drop-in uses the runner binary at `/usr/local/bin/forgejo-runner` and enables the GCE firewall profile. That profile allows CI containers to reach the host cache proxy and Google Cloud DNS while blocking new connections to other host services and to the metadata service.
 
 Install `cache-firewall.sh` at `/opt/quantoot-ci/cache-firewall.sh` with ownership `root:root` and mode `0755`, then start the runner.
 
